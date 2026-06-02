@@ -1,18 +1,16 @@
 import os
+import sqlite3
 import hashlib
 import secrets
-import re
 from datetime import datetime, timedelta
 from functools import wraps
 from flask import Flask, render_template, request, jsonify, g, Response, session, redirect, url_for
 import csv
 import io
-import psycopg2
-from psycopg2.extras import RealDictCursor
 
 app = Flask(__name__)
 app.secret_key = os.environ.get('SECRET_KEY', secrets.token_hex(32))
-DATABASE_URL = os.environ.get('DATABASE_URL', '')
+DATABASE = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'caliog.db')
 APP_PASSWORD_HASH = hashlib.sha256(os.environ.get('APP_PASSWORD', 'caliog2026').encode()).hexdigest()
 
 PLANS = {
@@ -24,7 +22,8 @@ PLANS = {
 
 def get_db():
     if 'db' not in g:
-        g.db = psycopg2.connect(DATABASE_URL, cursor_factory=RealDictCursor)
+        g.db = sqlite3.connect(DATABASE)
+        g.db.row_factory = sqlite3.Row
     return g.db
 
 
@@ -36,20 +35,18 @@ def close_db(exception):
 
 
 def init_db():
-    conn = psycopg2.connect(DATABASE_URL)
-    cur = conn.cursor()
-    cur.execute('''CREATE TABLE IF NOT EXISTS members (
-        id SERIAL PRIMARY KEY,
+    db = sqlite3.connect(DATABASE)
+    db.execute('''CREATE TABLE IF NOT EXISTS members (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
         name TEXT NOT NULL,
         phone TEXT DEFAULT '',
         join_date TEXT NOT NULL,
         last_payment TEXT NOT NULL,
         plan INTEGER NOT NULL DEFAULT 1,
-        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        created_at TEXT DEFAULT CURRENT_TIMESTAMP
     )''')
-    conn.commit()
-    cur.close()
-    conn.close()
+    db.commit()
+    db.close()
 
 
 def calc_next_due(last_payment, plan_months):
@@ -57,7 +54,7 @@ def calc_next_due(last_payment, plan_months):
     month = dt.month + plan_months
     year = dt.year + (month - 1) // 12
     month = (month - 1) % 12 + 1
-    day = min(dt.day, [31, 29 if year % 4 == 0 and (year % 100 != 0 or year % 400 == 0) else 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][month - 1])
+    day = min(dt.day, [31,29 if year%4==0 and (year%100!=0 or year%400==0) else 28,31,30,31,30,31,31,30,31,30,31][month-1])
     return datetime(year, month, day).strftime('%Y-%m-%d')
 
 
@@ -69,8 +66,6 @@ def days_until(date_str):
 
 def member_to_dict(row):
     m = dict(row)
-    if m.get('created_at'):
-        m['created_at'] = str(m['created_at'])
     plan_info = PLANS.get(m['plan'], PLANS[1])
     next_due = calc_next_due(m['last_payment'], plan_info['months'])
     days = days_until(next_due)
@@ -127,10 +122,8 @@ def index():
 @login_required
 def get_members():
     db = get_db()
-    cur = db.cursor()
-    cur.execute('SELECT * FROM members ORDER BY name')
-    members = [member_to_dict(r) for r in cur.fetchall()]
-    cur.close()
+    rows = db.execute('SELECT * FROM members ORDER BY name').fetchall()
+    members = [member_to_dict(r) for r in rows]
     return jsonify(members)
 
 
@@ -144,13 +137,11 @@ def add_member():
     if plan not in PLANS:
         plan = 1
     db = get_db()
-    cur = db.cursor()
-    cur.execute(
-        'INSERT INTO members (name, phone, join_date, last_payment, plan) VALUES (%s, %s, %s, %s, %s)',
+    db.execute(
+        'INSERT INTO members (name, phone, join_date, last_payment, plan) VALUES (?, ?, ?, ?, ?)',
         (data['name'].strip(), data.get('phone', '').strip(), data['join_date'], data['last_payment'], plan)
     )
     db.commit()
-    cur.close()
     return jsonify({'success': True}), 201
 
 
@@ -159,14 +150,11 @@ def add_member():
 def update_member(member_id):
     data = request.json
     db = get_db()
-    cur = db.cursor()
-    cur.execute('SELECT * FROM members WHERE id = %s', (member_id,))
-    existing = cur.fetchone()
+    existing = db.execute('SELECT * FROM members WHERE id = ?', (member_id,)).fetchone()
     if not existing:
-        cur.close()
         return jsonify({'error': 'Member not found'}), 404
-    cur.execute(
-        'UPDATE members SET name=%s, phone=%s, join_date=%s, last_payment=%s, plan=%s WHERE id=%s',
+    db.execute(
+        'UPDATE members SET name=?, phone=?, join_date=?, last_payment=?, plan=? WHERE id=?',
         (
             data.get('name', existing['name']).strip(),
             data.get('phone', existing['phone']).strip(),
@@ -177,7 +165,6 @@ def update_member(member_id):
         )
     )
     db.commit()
-    cur.close()
     return jsonify({'success': True})
 
 
@@ -185,10 +172,8 @@ def update_member(member_id):
 @login_required
 def delete_member(member_id):
     db = get_db()
-    cur = db.cursor()
-    cur.execute('DELETE FROM members WHERE id = %s', (member_id,))
+    db.execute('DELETE FROM members WHERE id = ?', (member_id,))
     db.commit()
-    cur.close()
     return jsonify({'success': True})
 
 
@@ -207,7 +192,6 @@ def import_members():
         start = 1
 
     db = get_db()
-    cur = db.cursor()
     imported = 0
     for line in lines[start:]:
         cols = [c.strip() for c in line.split('\t')]
@@ -227,14 +211,13 @@ def import_members():
         if not name or not join_date or not last_payment:
             continue
 
-        cur.execute(
-            'INSERT INTO members (name, phone, join_date, last_payment, plan) VALUES (%s, %s, %s, %s, %s)',
+        db.execute(
+            'INSERT INTO members (name, phone, join_date, last_payment, plan) VALUES (?, ?, ?, ?, ?)',
             (name, phone, join_date, last_payment, plan)
         )
         imported += 1
 
     db.commit()
-    cur.close()
     return jsonify({'imported': imported})
 
 
@@ -242,10 +225,8 @@ def import_members():
 @login_required
 def export_members():
     db = get_db()
-    cur = db.cursor()
-    cur.execute('SELECT * FROM members ORDER BY name')
-    members = [member_to_dict(r) for r in cur.fetchall()]
-    cur.close()
+    rows = db.execute('SELECT * FROM members ORDER BY name').fetchall()
+    members = [member_to_dict(r) for r in rows]
 
     output = io.StringIO()
     writer = csv.writer(output)
@@ -264,10 +245,8 @@ def export_members():
 @login_required
 def get_stats():
     db = get_db()
-    cur = db.cursor()
-    cur.execute('SELECT * FROM members')
-    members = [member_to_dict(r) for r in cur.fetchall()]
-    cur.close()
+    rows = db.execute('SELECT * FROM members').fetchall()
+    members = [member_to_dict(r) for r in rows]
     total = len(members)
     active = sum(1 for m in members if m['status'] == 'active')
     expiring = sum(1 for m in members if m['status'] == 'expiring')
@@ -279,6 +258,7 @@ def parse_date(s):
     if not s:
         return None
     s = s.strip()
+    import re
     m = re.match(r'^(\d{1,2})[/\-](\d{1,2})[/\-](\d{4})$', s)
     if m:
         try:
