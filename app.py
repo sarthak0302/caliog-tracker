@@ -1,12 +1,17 @@
 import os
 import sqlite3
+import hashlib
+import secrets
 from datetime import datetime, timedelta
-from flask import Flask, render_template, request, jsonify, g, Response
+from functools import wraps
+from flask import Flask, render_template, request, jsonify, g, Response, session, redirect, url_for
 import csv
 import io
 
 app = Flask(__name__)
+app.secret_key = os.environ.get('SECRET_KEY', secrets.token_hex(32))
 DATABASE = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'caliog.db')
+APP_PASSWORD_HASH = hashlib.sha256(os.environ.get('APP_PASSWORD', 'caliog2026').encode()).hexdigest()
 
 PLANS = {
     1: {'label': '1 Month', 'months': 1, 'price': 7000},
@@ -77,12 +82,44 @@ def member_to_dict(row):
     return m
 
 
+def login_required(f):
+    @wraps(f)
+    def decorated(*args, **kwargs):
+        if not session.get('authenticated'):
+            if request.path.startswith('/api/'):
+                return jsonify({'error': 'Unauthorized'}), 401
+            return redirect(url_for('login'))
+        return f(*args, **kwargs)
+    return decorated
+
+
+@app.route('/login', methods=['GET', 'POST'])
+def login():
+    if request.method == 'POST':
+        password = request.form.get('password', '')
+        if hashlib.sha256(password.encode()).hexdigest() == APP_PASSWORD_HASH:
+            session['authenticated'] = True
+            session.permanent = True
+            app.permanent_session_lifetime = timedelta(days=30)
+            return redirect(url_for('index'))
+        return render_template('login.html', error='Wrong password. Try again.')
+    return render_template('login.html', error=None)
+
+
+@app.route('/logout')
+def logout():
+    session.clear()
+    return redirect(url_for('login'))
+
+
 @app.route('/')
+@login_required
 def index():
     return render_template('index.html')
 
 
 @app.route('/api/members', methods=['GET'])
+@login_required
 def get_members():
     db = get_db()
     rows = db.execute('SELECT * FROM members ORDER BY name').fetchall()
@@ -91,6 +128,7 @@ def get_members():
 
 
 @app.route('/api/members', methods=['POST'])
+@login_required
 def add_member():
     data = request.json
     if not data.get('name') or not data.get('join_date') or not data.get('last_payment'):
@@ -108,6 +146,7 @@ def add_member():
 
 
 @app.route('/api/members/<int:member_id>', methods=['PUT'])
+@login_required
 def update_member(member_id):
     data = request.json
     db = get_db()
@@ -130,6 +169,7 @@ def update_member(member_id):
 
 
 @app.route('/api/members/<int:member_id>', methods=['DELETE'])
+@login_required
 def delete_member(member_id):
     db = get_db()
     db.execute('DELETE FROM members WHERE id = ?', (member_id,))
@@ -138,6 +178,7 @@ def delete_member(member_id):
 
 
 @app.route('/api/members/import', methods=['POST'])
+@login_required
 def import_members():
     data = request.json
     raw = data.get('data', '')
@@ -181,6 +222,7 @@ def import_members():
 
 
 @app.route('/api/members/export')
+@login_required
 def export_members():
     db = get_db()
     rows = db.execute('SELECT * FROM members ORDER BY name').fetchall()
@@ -200,6 +242,7 @@ def export_members():
 
 
 @app.route('/api/stats')
+@login_required
 def get_stats():
     db = get_db()
     rows = db.execute('SELECT * FROM members').fetchall()
